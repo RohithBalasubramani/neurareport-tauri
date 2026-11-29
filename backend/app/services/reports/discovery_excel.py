@@ -11,7 +11,7 @@ import logging
 import math
 import re
 from collections import Counter
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Sequence
 
@@ -74,22 +74,30 @@ def _infer_primary_table(mapping_section: Mapping[str, str] | None) -> str | Non
     return seen[0] if seen else None
 
 
-def _snap_end_of_day(dt: datetime) -> datetime:
-    """Snap an end-date to the end of its specified precision.
+def _snap_end_of_day(dt: datetime, raw: Any = None) -> datetime:
+    """Return the last instant an end bound includes (callers compare with <=).
 
-    - Date-only  (00:00:00.000000) → 23:59:59.999999  (include whole day)
-    - HH:MM only (ss=0, us=0)      → HH:MM:59.999999  (include whole minute)
-    - HH:MM:SS   (us=0)            → HH:MM:SS.999999  (include whole second)
-    - Already has microseconds      → unchanged
+    - Date-only ("2026-11-29")            → 23:59:59.999999 (whole day)
+    - 23:59 (seconds 0)                    → 23:59:59.999999 (rest of the day)
+    - Any other whole minute ("06:00",
+      "06:00:00")                          → just before it: a report ending at
+      06:00 stops where the next one starting at 06:00 begins, so a batch at
+      06:00:15 is not counted in both days
+    - HH:MM:SS with seconds               → HH:MM:SS.999999 (whole second)
+    - Already has microseconds             → unchanged
 
-    This ensures ``2026-02-19 18:00`` includes records at 18:00:30, etc.
+    ``raw`` is the bound as typed; without it a bare midnight is read as a
+    date-only bound (the old behaviour).
     """
     if dt.microsecond != 0:
         return dt
-    if dt.hour == 0 and dt.minute == 0 and dt.second == 0:
+    date_only = len(str(raw).strip()) == 10 if raw is not None else (
+        dt.hour == 0 and dt.minute == 0 and dt.second == 0
+    )
+    if date_only or (dt.hour == 23 and dt.minute == 59 and dt.second == 0):
         return dt.replace(hour=23, minute=59, second=59, microsecond=999999)
     if dt.second == 0:
-        return dt.replace(second=59, microsecond=999999)
+        return dt - timedelta(microseconds=1)
     return dt.replace(microsecond=999999)
 
 
@@ -162,7 +170,7 @@ def _apply_date_filter(df: pd.DataFrame, column: str, start: str, end: str) -> p
     end_dt = _parse_date_like(end)
     if start_dt is None or end_dt is None:
         return df
-    end_dt = _snap_end_of_day(end_dt)
+    end_dt = _snap_end_of_day(end_dt, end)
     dt_series = _coerce_datetime_series(df[column])
     mask = (dt_series >= start_dt) & (dt_series <= end_dt)
     return df.loc[mask.fillna(False)]

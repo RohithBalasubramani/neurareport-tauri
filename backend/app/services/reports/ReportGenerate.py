@@ -823,6 +823,33 @@ def fill_and_print(
             if base in cf:
                 return cf[base]
 
+        # 3a. Counter batches (pre_aggregate first_per_run): the row is stamped
+        # when the batch finished and prev_timestamp_utc is when the previous
+        # batch finished, i.e. when this one started (empty after a reset).
+        if "prev_timestamp_utc" in cf and tok_low in ("start_time", "end_time", "duration_sec", "dur_sec", "duration"):
+            def _ts(v):
+                if v is None or (isinstance(v, float) and v != v) or str(v).strip() in ("", "NaT", "nan", "None"):
+                    return None
+                return str(v).strip()
+
+            def _clock(s):
+                return s.split("T", 1)[1] if "T" in s else (s.split(" ", 1)[1] if " " in s else s)
+
+            started, finished = _ts(cf.get("prev_timestamp_utc")), _ts(cf.get("timestamp_utc"))
+            if tok_low == "start_time":
+                return _clock(started) if started else ""
+            if tok_low == "end_time":
+                return _clock(finished) if finished else ""
+            if not (started and finished):
+                return ""
+            from datetime import datetime
+            try:
+                a = datetime.fromisoformat(started.replace("Z", "+00:00").replace(" ", "T", 1))
+                b = datetime.fromisoformat(finished.replace("Z", "+00:00").replace(" ", "T", 1))
+                return int(abs((b - a).total_seconds()))
+            except (ValueError, TypeError):
+                return ""
+
         # 3b. Timestamp column fallback: start_time → timestamp_utc
         if tok_low in ("start_time",) and "timestamp_utc" in cf:
             ts = str(cf["timestamp_utc"])

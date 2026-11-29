@@ -164,16 +164,23 @@ class SQLiteDataFrameLoader:
             conditions.append(f'"{quoted_col}" >= ?')
             params.append(_with_sep(start_date))
         if end_date:
-            conditions.append(f'"{quoted_col}" <= ?')
             ed = _with_sep(end_date)
-            # Snap to end of the specified precision so the boundary
-            # is inclusive (e.g. 18:00 includes 18:00:30+05:30).
+            op = "<="
+            # Same rule as discovery_excel._snap_end_of_day:
+            #  - a date-only end, or 23:59, includes the rest of that day;
+            #  - any other whole minute ("06:00" / "06:00:00") stops just before
+            #    it, so a report ending at 06:00 and the next one starting at
+            #    06:00 do not both count a batch logged at 06:00:15;
+            #  - HH:MM:SS with seconds includes that whole second.
             if len(ed) == 10:       # YYYY-MM-DD
                 ed = ed + sep + "23:59:59.999999"
-            elif len(ed) == 16:     # YYYY-MM-DD HH:MM
-                ed = ed + ":59.999999"
+            elif len(ed) in (16, 19) and ed[11:16] == "23:59" and ed[16:19] in ("", ":00"):
+                ed = ed[:16] + ":59.999999"
+            elif len(ed) == 16 or (len(ed) == 19 and ed.endswith(":00")):
+                ed, op = ed[:16] + ":00", "<"
             elif len(ed) == 19:     # YYYY-MM-DD HH:MM:SS
                 ed = ed + ".999999"
+            conditions.append(f'"{quoted_col}" {op} ?')
             params.append(ed)
 
         where = f" WHERE {' AND '.join(conditions)}" if conditions else ""

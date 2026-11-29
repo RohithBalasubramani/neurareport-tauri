@@ -208,3 +208,122 @@ def test_batch_number_filter_keeps_every_batch_with_that_number(tmp_path):
     assert len(adapter.resolve_row_data(loader, {}, **window)) == 4
     two = adapter.resolve_row_data(loader, {}, value_filters={"batch_number": ["2"]}, **window)
     assert [float(v) for v in two["row_water"]] == [47.0, 44.0]
+
+
+def test_report_day_end_stops_where_the_next_day_starts(tmp_path):
+    # 06:00 -> 06:00 reports must not both count a batch logged at 06:00:15.
+    db = tmp_path / "recipe_log.sqlite3"
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE recipes (id INTEGER PRIMARY KEY, recipe_name TEXT, start_time TEXT)")
+    con.executemany("INSERT INTO recipes (recipe_name, start_time) VALUES (?, ?)",
+                    [("A", "2026-10-08 10:00:00"), ("B", "2026-10-09 05:59:59"),
+                     ("C", "2026-10-09 06:00:00"), ("D", "2026-10-09 06:00:15")])
+    con.commit(); con.close()
+    loader = SQLiteDataFrameLoader(db)
+    for end in ("2026-10-09 06:00", "2026-10-09 06:00:00"):
+        day1 = loader.frame_date_filtered("recipes", "start_time", "2026-10-08 06:00:00", end)
+        assert sorted(day1["recipe_name"]) == ["A", "B"], end
+    day2 = loader.frame_date_filtered("recipes", "start_time", "2026-10-09 06:00:00", "2026-10-10 06:00:00")
+    assert sorted(day2["recipe_name"]) == ["C", "D"]
+    # "23:59" still means the rest of that day
+    late = loader.frame_date_filtered("recipes", "start_time", "2026-10-08 00:00", "2026-10-08 23:59")
+    assert list(late["recipe_name"]) == ["A"]
+
+
+def test_records_logged_twice_are_counted_once(tmp_path):
+    db = tmp_path / "recipe_log.sqlite3"
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE recipes (id INTEGER PRIMARY KEY, recipe_name TEXT, start_time TEXT, bin1_act REAL)")
+    con.executemany("INSERT INTO recipes (recipe_name, start_time, bin1_act) VALUES (?, ?, ?)",
+                    [("THIRDPARTY", "2026-09-05 06:31:26", 49), ("THIRDPARTY", "2026-09-05 06:31:26", 49),
+                     ("THIRDPARTY", "2026-09-05 06:40:00", 49)])
+    con.commit(); con.close()
+    contract = {"mapping": {"row_name": "recipes.recipe_name", "row_act": "recipes.bin1_act"},
+                "date_columns": {"recipes": "start_time"},
+                "row_tokens": ["row_name", "row_act"], "tokens": {"row_tokens": ["row_name", "row_act"]}}
+    out = ContractAdapter(contract).resolve_row_data(SQLiteDataFrameLoader(db), {}, start_date="2026-09-05 06:00:00",
+                                                     end_date="2026-09-06 06:00:00")
+    assert len(out) == 2
+
+
+def _runtime(tmp_path, rows, cols=("M_HRS", "M_MIN")):
+    db = tmp_path / "test.db"
+    con = sqlite3.connect(db)
+    con.execute(f"CREATE TABLE neuract__RUNHOURS (timestamp_utc TEXT, {', '.join(c + ' REAL' for c in cols)})")
+    con.executemany(f"INSERT INTO neuract__RUNHOURS VALUES ({', '.join('?' * (len(cols) + 1))})", rows)
+    con.commit(); con.close()
+    toks = ["machine_name", "run_date", "start_time", "end_time", "duration_sec", "shift_no", "total_time"]
+    contract = {
+        "mapping": {t: "COMPUTED" for t in toks},
+        "join": {"parent_table": "neuract__RUNHOURS", "parent_key": "rowid", "child_table": "neuract__RUNHOURS", "child_key": "rowid"},
+        "date_columns": {"neuract__RUNHOURS": "timestamp_utc"},
+        "reshape_rules": [{"strategy": "WINDOW_DIFF", "source_table": "neuract__RUNHOURS", "timestamp_column": "timestamp_utc",
+                           "column_groups": [{"machine_name": "M", "columns": list(cols)}], "output_columns": toks}],
+        "row_tokens": toks, "tokens": {"row_tokens": toks},
+    }
+    return ContractAdapter(contract).resolve_row_data(SQLiteDataFrameLoader(db), {}, start_date="2026-11-28 06:00:00",
+                                                      end_date="2026-11-29 06:00:00")
+
+
+def _clock(sec):
+    return f"2026-11-28T{6 + sec // 3600:02d}:{sec // 60 % 60:02d}:{sec % 60:02d}+05:30"
+
+
+def test_runtime_minute_meter_read_every_34_s_is_one_run(tmp_path):
+    # Meter counts whole minutes, logger reads every 34 s: half the readings show
+    # no change although the machine runs non-stop for 30 minutes.
+    rows = [(_clock(t), 100, (t // 60) % 60) for t in range(0, 1800, 34)]
+    out = _runtime(tmp_path, rows)
+    assert len(out) == 1
+    assert abs(int(out.iloc[0]["duration_sec"]) - 29 * 60) <= 60
+
+
+def test_runtime_stop_splits_runs_and_wobbling_seconds_add_nothing(tmp_path):
+    rows, meter = [], 100 * 3600
+    for t in range(0, 3600, 30):
+        running = t < 900 or t >= 2700          # runs 15 min, stops 30 min, runs again
+        if running and t:
+            meter += 30
+        wobble = 4 if (t // 30) % 2 else 31     # stopped: SEC flips 31 <-> 4, MIN stays
+        sec = meter % 60 if running else wobble
+        rows.append((_clock(t), meter // 3600, (meter // 60) % 60, sec))
+    out = _runtime(tmp_path, rows, cols=("M_HRS", "M_MIN", "M_SEC"))
+    assert len(out) == 2
+    assert abs(sum(int(d) for d in out["duration_sec"]) - (900 + 870)) <= 90
+
+
+def test_runtime_minutes_that_wrap_every_hour_keep_counting(tmp_path):
+    # G5A_2_MC: HRS never moves, MIN wraps 59 -> 0 each hour.
+    rows = [(_clock(t), 0, (t // 60) % 60) for t in range(0, 3 * 3600, 34)]
+    out = _runtime(tmp_path, rows)
+    assert len(out) == 1
+    assert int(out.iloc[0]["duration_sec"]) > 3 * 3600 - 300
+
+
+def test_counter_batches_start_when_the_previous_batch_finished():
+    df = pd.DataFrame({
+        "timestamp_utc": [f"2026-11-28T14:{m:02d}:00+05:30" for m in range(8)],
+        "BATCH_COUNT": [0.0, 1.0, 1.0, 2.0, 2.0, 0.0, 1.0, 1.0],
+    })
+    adapter = ContractAdapter({"mapping": {}, "pre_aggregate": {
+        "batch_column": "BATCH_COUNT", "timestamp_column": "timestamp_utc", "strategy": "first_per_run", "skip_value": 0}})
+    out = adapter._apply_pre_aggregate_df(df)
+    assert list(out["timestamp_utc"]) == ["2026-11-28T14:01:00+05:30", "2026-11-28T14:03:00+05:30", "2026-11-28T14:06:00+05:30"]
+    assert list(out["prev_timestamp_utc"]) == ["", "2026-11-28T14:01:00+05:30", ""]
+
+
+def test_value_labels_replace_sensor_fault_readings(tmp_path):
+    db = tmp_path / "test.db"
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE neuract__TEMPERATURES (timestamp_utc TEXT, A REAL)")
+    con.executemany("INSERT INTO neuract__TEMPERATURES VALUES (?, ?)",
+                    [("2026-11-28T06:00:05+05:30", 452), ("2026-11-28T06:00:11+05:30", 63011)])
+    con.commit(); con.close()
+    contract = {"mapping": {"row_a": "neuract__TEMPERATURES.A"},
+                "row_computed": {"row_a": {"op": "divide", "left": "A", "right": 10}},
+                "date_columns": {"neuract__TEMPERATURES": "timestamp_utc"},
+                "value_labels": {">=1000": "Sensor fault"},
+                "row_tokens": ["row_a"], "tokens": {"row_tokens": ["row_a"]}}
+    out = ContractAdapter(contract).resolve_row_data(SQLiteDataFrameLoader(db), {}, start_date="2026-11-28 06:00:00",
+                                                     end_date="2026-11-28 07:00:00")
+    assert [str(v) for v in out["row_a"]] == ["45.2", "Sensor fault"]

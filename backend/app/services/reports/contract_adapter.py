@@ -443,7 +443,7 @@ class ContractAdapter:
         if start_dt is None and end_dt is None:
             return df
         if end_dt is not None:
-            end_dt = _snap_end_of_day(end_dt)
+            end_dt = _snap_end_of_day(end_dt, end_date)
 
         dt_series = _coerce_datetime_series(df[date_col])
         mask = pd.Series(True, index=df.index)
@@ -497,6 +497,8 @@ class ContractAdapter:
           strategy       – currently only "first_per_run"
           skip_value     – batch_column value to exclude (e.g. 0)
         """
+        import pandas as pd
+
         pa = self._pre_aggregate
         batch_col = pa.get("batch_column", "")
         ts_col = pa.get("timestamp_column", "")
@@ -520,6 +522,21 @@ class ContractAdapter:
             # "1.0" and "1" are the same batch value (counters are often stored as REAL)
             key = df[batch_col].ffill().astype(str).str.strip().map(self._normalize_numeric_str)
             df["__run__"] = (key != key.shift()).cumsum()
+            if ts_col and ts_col in df.columns:
+                # The counter steps up when a batch finishes, so a run's first row
+                # is that batch's finish and the previous run's first row is
+                # when it started. After a reset (previous value is not one
+                # less) the start is unknown and stays empty.
+                runs = df.groupby("__run__", sort=True).agg(__key__=(batch_col, "first"), __first__=(ts_col, "first"))
+                num = pd.to_numeric(runs["__key__"], errors="coerce")
+                # a real step: previous value one less and itself a batch (not the
+                # reset value 0, whose first row is the reset, not a batch finish)
+                stepped = ((num - num.shift()) == 1) & (num.shift() >= 1)
+                runs["__prev__"] = runs["__first__"].shift().where(stepped)
+                # "" (not NaN) when unknown, so the batch header keeps the field
+                # and shows an empty start instead of falling back to old rules
+                df["prev_timestamp_utc"] = df["__run__"].map(runs["__prev__"]).astype(object).where(
+                    lambda s: s.notna(), "")
             if skip_value is not None:
                 df = df.loc[key != self._normalize_numeric_str(str(skip_value).strip())]
                 if df.empty:
@@ -1017,6 +1034,16 @@ class ContractAdapter:
         df = self._apply_date_filter_df(df, source_table, start_date, end_date)
         logger.info("resolve_row_data: %d rows after date filter (start=%s end=%s)", len(df), start_date, end_date)
 
+        # Time-stamped records that repeat in every column except the row id are
+        # the same record logged twice (Coastal's recipe log saved some batches
+        # twice under a new id); keep one so batches and weights are not doubled.
+        if date_col and date_col in df.columns and not df.empty:
+            _same = [c for c in df.columns if str(c).lower() not in ("__rowid__", "rowid", "id")]
+            _before = len(df)
+            df = df.drop_duplicates(subset=_same, keep="first")
+            if len(df) != _before:
+                logger.info("resolve_row_data: dropped %d repeated records from %s", _before - len(df), source_table)
+
         # Apply value filters. A filter whose column does not exist yet (e.g.
         # machine_name, which WINDOW_DIFF creates from RUNHOURS columns) is kept
         # and applied after the reshape instead of being silently dropped.
@@ -1185,6 +1212,30 @@ class ContractAdapter:
                     ascending.append(not (len(parts) > 1 and parts[1].upper() == "DESC"))
             if sort_by:
                 result_df = result_df.sort_values(sort_by, ascending=ascending, ignore_index=True)
+
+        # Optional, per template: show a label instead of special readings.
+        # Keys are an exact value ("6553.5") or a limit (">=1000", "<=-50");
+        # e.g. Coastal's PT100 inputs read 6300-6553 when a sensor is broken:
+        # "value_labels": {">=1000": "Sensor fault"}. Only row values change.
+        labels = self._raw.get("value_labels") or {}
+        if isinstance(labels, Mapping) and labels and not result_df.empty:
+            rules = []
+            for key, label in labels.items():
+                text = str(key).strip()
+                op = text[:2] if text[:2] in (">=", "<=") else "=="
+                try:
+                    rules.append((op, float(text[2:] if op != "==" else text), label))
+                except (TypeError, ValueError):
+                    continue
+            for tok in [c for c in result_df.columns if not str(c).startswith("__cf_")]:
+                nums = pd.to_numeric(result_df[tok], errors="coerce")
+                if nums.isna().all():
+                    continue
+                for op, value, label in rules:
+                    hit = nums >= value if op == ">=" else (nums <= value if op == "<=" else (nums - value).abs() < 1e-9)
+                    hit = hit.fillna(False)
+                    if hit.any():
+                        result_df[tok] = result_df[tok].astype(object).where(~hit, label)
 
         return result_df
 
@@ -1932,42 +1983,71 @@ class ContractAdapter:
             if len(cols) > 2:
                 composite = composite + df[cols[2]]
 
-            # Detect changes: where composite value differs from previous
-            diffs = composite.diff().fillna(0)
-            is_changing = diffs != 0
-
-            # Find intervals where machine is running (consecutive changing rows)
+            # The meter moves in whole steps (minutes when HRS/MIN are logged,
+            # seconds when SEC is too) but the logger reads it every ~30 s, so a
+            # running machine shows "no change" between steps. Ending a run at
+            # the first unchanged reading chopped a day-long run into ~1-minute
+            # pieces and lost the gaps (Coastal C1A_MC, 28 Nov 2026: report
+            # 21.06 h, meter 23.95 h).
+            #
+            # Turn the raw meter into "running seconds so far". A meter only
+            # goes up, so only new highs count: a sub-counter that wobbles
+            # (Coastal M1A_18_MC_SEC 31 -> 4 -> 31 while MIN stands still) adds
+            # nothing. A drop of more than 30 minutes is a reset or a rollover
+            # (G5A_2_MC's HRS never moves, so MIN wraps 59 -> 0 every hour); the
+            # time across it is counted as below.
             timestamps = pd.to_datetime(df[ts_col], errors="coerce")
-            run_start = None
+            raw = composite
+            reset = raw.diff() < -1800
+            advance = raw.groupby(reset.cumsum()).cummax().diff().clip(lower=0).fillna(0)
+            elapsed = timestamps.diff().dt.total_seconds().fillna(0)
+            # across a wrap the meter ran from the old value to the top and on
+            # to the new one: count the time since the last reading, but no more
+            # than the new value plus one step (60 s)
+            advance = advance.where(~reset, np.minimum(raw.clip(lower=0) + 60.0, elapsed.clip(lower=0)))
+            diffs = advance
+            composite = advance.cumsum()
 
-            for idx in range(len(df)):
-                if is_changing.iloc[idx]:
-                    if run_start is None:
-                        # Start of a run interval — use PREVIOUS timestamp as start
-                        run_start = idx - 1 if idx > 0 else idx
-                else:
-                    if run_start is not None:
-                        # End of run interval
-                        start_ts = timestamps.iloc[run_start]
-                        end_ts = timestamps.iloc[idx - 1] if idx > 0 else timestamps.iloc[idx]
-                        if pd.notna(start_ts) and pd.notna(end_ts):
-                            dur = int((end_ts - start_ts).total_seconds())
-                            if dur > 0:
-                                intervals.append(self._make_interval_row(
-                                    machine_name, start_ts, end_ts, dur, shift_boundaries
-                                ))
-                        run_start = None
+            slack = float(rule.get("pace_slack_sec") or 5.0)   # clock jitter between logger and meter
 
-            # Close open interval at end
-            if run_start is not None:
-                start_ts = timestamps.iloc[run_start]
-                end_ts = timestamps.iloc[len(df) - 1]
+            def _secs(a, b) -> float:
+                return (timestamps.iloc[b] - timestamps.iloc[a]).total_seconds()
+
+            def _close(first_i: int, last_i: int) -> None:
+                # The machine started after the previous reading and at most
+                # one meter step (what the meter added) before this one.
+                start_ts = max(timestamps.iloc[first_i - 1],
+                               timestamps.iloc[first_i] - pd.Timedelta(seconds=float(diffs.iloc[first_i])))
+                end_ts = timestamps.iloc[last_i]
                 if pd.notna(start_ts) and pd.notna(end_ts):
-                    dur = int((end_ts - start_ts).total_seconds())
+                    # Duration is what the meter added, not the clock span: a
+                    # machine that runs in short bursts between readings (seconds
+                    # meter adds 10-30 s per 34 s reading) ran less than the span.
+                    dur = int(min(float(composite.iloc[last_i] - composite.iloc[first_i - 1]),
+                                  (end_ts - start_ts).total_seconds()))
                     if dur > 0:
                         intervals.append(self._make_interval_row(
                             machine_name, start_ts, end_ts, dur, shift_boundaries
                         ))
+
+            # Keep a run going while the meter keeps pace with the clock. When
+            # the machine runs non-stop, the time between two steps exceeds
+            # what the meter added only by the delay until this reading saw the
+            # step, i.e. at most the gap before this reading (readings arrive
+            # irregularly, 30 s to 2 min apart). More than that is a stop.
+            first_i = last_i = None
+            for idx in range(1, len(df)):
+                if not diffs.iloc[idx] > 0 or pd.isna(timestamps.iloc[idx]) or pd.isna(timestamps.iloc[idx - 1]):
+                    continue   # unchanged, meter reset, or no time
+                if last_i is not None and \
+                        _secs(last_i, idx) - float(composite.iloc[idx] - composite.iloc[last_i]) <= _secs(idx - 1, idx) + slack:
+                    last_i = idx
+                    continue
+                if first_i is not None:
+                    _close(first_i, last_i)
+                first_i = last_i = idx
+            if first_i is not None:
+                _close(first_i, last_i)
 
         if not intervals:
             return pd.DataFrame(columns=[

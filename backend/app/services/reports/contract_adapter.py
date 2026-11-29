@@ -1021,16 +1021,28 @@ class ContractAdapter:
         # machine_name, which WINDOW_DIFF creates from RUNHOURS columns) is kept
         # and applied after the reshape instead of being silently dropped.
         late_value_filters: Dict[str, list] = {}
+        batch_value_filters: Dict[str, list] = {}
+        _batch_col = (self._pre_aggregate or {}).get("batch_column", "")
         if value_filters:
             for _fk, _fv in value_filters.items():
                 _m = _DIRECT_COLUMN_RE.match(self._optional_filters.get(_fk, "") or "")
-                if (_m.group("column") if _m else _fk) not in df.columns:
+                _col = _m.group("column") if _m else _fk
+                if _col not in df.columns:
                     late_value_filters[_fk] = _fv
-            df = self._apply_value_filters_df(df, value_filters)
+                elif _batch_col and _col == _batch_col:
+                    # A filter on the batch counter must wait until batches are
+                    # split: filtering first leaves e.g. three separate "batch 5"
+                    # runs next to each other, which would merge into one.
+                    batch_value_filters[_fk] = _fv
+            df = self._apply_value_filters_df(
+                df, {k: v for k, v in value_filters.items() if k not in batch_value_filters}
+            )
 
         # Apply pre_aggregate (collapse time-series into one row per batch)
         if self._pre_aggregate:
             df = self._apply_pre_aggregate_df(df)
+        if batch_value_filters:
+            df = self._apply_value_filters_df(df, batch_value_filters)
 
         # Apply group_aggregate (sum across batches → single row)
         if self._group_aggregate:

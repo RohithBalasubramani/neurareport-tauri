@@ -178,3 +178,33 @@ def test_machine_filter_applies_after_run_intervals_are_built(tmp_path):
     one = adapter.resolve_row_data(loader, {}, start_date="2026-04-24 06:00", end_date="2026-04-25 06:00",
                                    value_filters={"machine_name": ["c2a_mc"]})
     assert len(one) > 0 and set(one["machine_name"]) == {"C2A_MC"}
+
+
+def test_batch_number_filter_keeps_every_batch_with_that_number(tmp_path):
+    # Coastal SCALE_2_3, counter runs 1-2, reset, 1-2: picking "batch 2" must give
+    # both batch-2s, not one merged batch (the filter has to wait for the run split).
+    db = tmp_path / "recipe_log.sqlite3"
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE neuract__SCALE_2_3 (timestamp_utc TEXT, BATCH_COUNT REAL, WATER_PV REAL)")
+    counts = [0.0, 1.0, 1.0, 2.0, 2.0, 0.0, 1.0, 2.0, 2.0]
+    pvs = [2, 45, 45, 47, 47, 1, 49, 44, 44]
+    con.executemany(
+        "INSERT INTO neuract__SCALE_2_3 VALUES (?, ?, ?)",
+        [(f"2026-11-28T14:{m:02d}:00+05:30", c, p) for m, (c, p) in enumerate(zip(counts, pvs))],
+    )
+    con.commit(); con.close()
+    contract = {
+        "mapping": {"row_water": "neuract__SCALE_2_3.WATER_PV"},
+        "date_columns": {"neuract__SCALE_2_3": "timestamp_utc"},
+        "filters": {"optional": {"batch_number": "neuract__SCALE_2_3.BATCH_COUNT"}},
+        "pre_aggregate": {"batch_column": "BATCH_COUNT", "timestamp_column": "timestamp_utc",
+                          "strategy": "first_per_run", "skip_value": 0},
+        "row_tokens": ["row_water"],
+        "tokens": {"row_tokens": ["row_water"]},
+    }
+    adapter = ContractAdapter(contract)
+    loader = SQLiteDataFrameLoader(db)
+    window = dict(start_date="2026-11-28 06:00", end_date="2026-11-29 06:00")
+    assert len(adapter.resolve_row_data(loader, {}, **window)) == 4
+    two = adapter.resolve_row_data(loader, {}, value_filters={"batch_number": ["2"]}, **window)
+    assert [float(v) for v in two["row_water"]] == [47.0, 44.0]

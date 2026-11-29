@@ -22,6 +22,7 @@ import asyncio
 import json
 import os
 import re
+import shutil
 import sys
 import tempfile
 from pathlib import Path
@@ -34,6 +35,28 @@ _PDF_RENDER_TIMEOUT_MS = int(os.environ.get("NEURA_PDF_RENDER_TIMEOUT_MS", "6000
 _CHUNK_THRESHOLD = int(os.environ.get("NEURA_PDF_CHUNK_THRESHOLD", "8000"))
 # Rows per chunk when chunking.
 _CHUNK_SIZE = int(os.environ.get("NEURA_PDF_CHUNK_SIZE", "5000"))
+
+
+_BASE_TAG_RE = re.compile(r"<base\b", re.IGNORECASE)
+_HEAD_OPEN_RE = re.compile(r"<head\b[^>]*>", re.IGNORECASE)
+
+
+async def _load_html(page, html: str, base_url: str, tmp_dir: str, name: str) -> None:
+    """Open ``html`` in ``page`` from a file instead of ``page.set_content``.
+
+    ``set_content`` sends the whole document through the browser's DevTools
+    pipe, which refuses messages over 100 MB ("Too large read data is pending:
+    capacity=104857600"); the browser then closes and the report fails with
+    TargetClosedError. Loading from a file has no such limit. A <base> tag
+    keeps relative links (images, fonts) pointing at the template folder.
+    """
+    if not _BASE_TAG_RE.search(html):
+        base_tag = f'<base href="{base_url.rstrip("/")}/">'
+        head = _HEAD_OPEN_RE.search(html)
+        html = html[: head.end()] + base_tag + html[head.end():] if head else base_tag + html
+    path = Path(tmp_dir) / name
+    path.write_text(html, encoding="utf-8")
+    await page.goto(path.resolve().as_uri(), wait_until="load", timeout=_PDF_RENDER_TIMEOUT_MS)
 
 
 def _count_tr(html: str) -> int:
@@ -151,15 +174,17 @@ async def _convert(html_path: str, pdf_path: str, base_dir: str, pdf_scale: floa
 
         if not needs_chunking:
             # Standard single-pass rendering
+            single_tmp = tempfile.mkdtemp(prefix="neura_pdf_page_")
             context = await browser.new_context(base_url=base_url)
             try:
                 page = await context.new_page()
                 page.set_default_timeout(_PDF_RENDER_TIMEOUT_MS)
-                await page.set_content(html_source, wait_until="load", timeout=_PDF_RENDER_TIMEOUT_MS)
+                await _load_html(page, html_source, base_url, single_tmp, "page.html")
                 await _render_single(page, pdf_path, scale_value)
             finally:
                 await context.close()
                 await browser.close()
+                shutil.rmtree(single_tmp, ignore_errors=True)
             return
 
         # Chunked rendering for large documents
@@ -177,7 +202,7 @@ async def _convert(html_path: str, pdf_path: str, base_dir: str, pdf_scale: floa
                 try:
                     page = await context.new_page()
                     page.set_default_timeout(_PDF_RENDER_TIMEOUT_MS)
-                    await page.set_content(chunk_html, wait_until="load", timeout=_PDF_RENDER_TIMEOUT_MS)
+                    await _load_html(page, chunk_html, base_url, tmp_dir, f"chunk_{idx:04d}.html")
                     await _render_single(page, chunk_pdf, scale_value)
                     chunk_paths.append(chunk_pdf)
                     print(f"[pdf_worker] Chunk {idx + 1}/{len(chunks)} done", file=sys.stderr)
@@ -189,16 +214,8 @@ async def _convert(html_path: str, pdf_path: str, base_dir: str, pdf_scale: floa
             print(f"[pdf_worker] Merged {len(chunk_paths)} chunks into {pdf_path}", file=sys.stderr)
         finally:
             await browser.close()
-            # Cleanup temp files
-            for cp in chunk_paths:
-                try:
-                    os.unlink(cp)
-                except OSError:
-                    pass
-            try:
-                os.rmdir(tmp_dir)
-            except OSError:
-                pass
+            # Cleanup temp files (chunk PDFs and the chunk HTML pages)
+            shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 def main() -> None:

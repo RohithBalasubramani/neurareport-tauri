@@ -481,8 +481,9 @@ class ContractAdapter:
             if not normalized:
                 continue
             # Normalize both sides for numeric comparison (e.g. "1" matches "1.0")
-            norm_set = set(normalized) | {self._normalize_numeric_str(v) for v in normalized}
-            series = df[col_name].astype(str).str.strip()
+            # and ignore letter case ("fluto_28p" matches "FLUTO_28P").
+            norm_set = {v.casefold() for v in normalized} | {self._normalize_numeric_str(v) for v in normalized}
+            series = df[col_name].astype(str).str.strip().str.casefold()
             norm_series = series.map(self._normalize_numeric_str)
             mask = mask & (series.isin(norm_set) | norm_series.isin(norm_set))
         return df.loc[mask.fillna(False)]
@@ -507,23 +508,30 @@ class ContractAdapter:
         if df.empty:
             return df
 
-        # Filter out rows matching skip_value
-        if skip_value is not None:
+        if strategy == "first_per_run":
+            # A "run" is a stretch of consecutive rows with the same batch
+            # value. Counters such as Coastal's BATCH_COUNT reset to 0 and count
+            # 1, 2, 3 ... again several times a day, so the same value can mark
+            # different batches; runs must be found in time order, before the
+            # skip_value rows (the resets) are removed.
+            df = df.copy()
+            if ts_col and ts_col in df.columns:
+                df = df.sort_values(ts_col, ascending=True, kind="stable")
+            # "1.0" and "1" are the same batch value (counters are often stored as REAL)
+            key = df[batch_col].ffill().astype(str).str.strip().map(self._normalize_numeric_str)
+            df["__run__"] = (key != key.shift()).cumsum()
+            if skip_value is not None:
+                df = df.loc[key != self._normalize_numeric_str(str(skip_value).strip())]
+                if df.empty:
+                    return df.drop(columns="__run__")
+            if ts_col and ts_col in df.columns:
+                # Last timestamp of each run = batch end time
+                df["end_timestamp_utc"] = df.groupby("__run__", sort=False)[ts_col].transform("last")
+            df = df.drop_duplicates(subset=["__run__"], keep="first").drop(columns="__run__")
+        elif skip_value is not None:
+            # Filter out rows matching skip_value
             mask = df[batch_col].astype(str).str.strip() != str(skip_value).strip()
             df = df.loc[mask]
-            if df.empty:
-                return df
-
-        if strategy == "first_per_run":
-            # Sort by timestamp if available, then keep first row per batch
-            if ts_col and ts_col in df.columns:
-                df = df.sort_values(ts_col, ascending=True)
-                # Capture last timestamp per batch as end_timestamp_utc
-                # (before dedup removes them)
-                end_ts = df.groupby(batch_col, sort=False)[ts_col].transform("last")
-                df = df.copy()
-                df["end_timestamp_utc"] = end_ts
-            df = df.drop_duplicates(subset=[batch_col], keep="first")
 
         logger.info("pre_aggregate applied: %s → %d rows", strategy, len(df))
         return df
@@ -1009,8 +1017,15 @@ class ContractAdapter:
         df = self._apply_date_filter_df(df, source_table, start_date, end_date)
         logger.info("resolve_row_data: %d rows after date filter (start=%s end=%s)", len(df), start_date, end_date)
 
-        # Apply value filters
+        # Apply value filters. A filter whose column does not exist yet (e.g.
+        # machine_name, which WINDOW_DIFF creates from RUNHOURS columns) is kept
+        # and applied after the reshape instead of being silently dropped.
+        late_value_filters: Dict[str, list] = {}
         if value_filters:
+            for _fk, _fv in value_filters.items():
+                _m = _DIRECT_COLUMN_RE.match(self._optional_filters.get(_fk, "") or "")
+                if (_m.group("column") if _m else _fk) not in df.columns:
+                    late_value_filters[_fk] = _fv
             df = self._apply_value_filters_df(df, value_filters)
 
         # Apply pre_aggregate (collapse time-series into one row per batch)
@@ -1039,6 +1054,9 @@ class ContractAdapter:
                 for out_col in rule.get("output_columns", []):
                     if out_col:
                         melt_alias_set.add(out_col)
+
+        if late_value_filters:
+            df = self._apply_value_filters_df(df, late_value_filters)
 
         # Apply post_aggregate (runs AFTER reshape, e.g. group melted rows by material)
         if self._post_aggregate:

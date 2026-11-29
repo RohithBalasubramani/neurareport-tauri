@@ -12,6 +12,8 @@ import json
 import logging
 import os
 import re
+import shutil
+import tempfile
 from backend.app.repositories.dataframes import sqlite_shim as sqlite3
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
@@ -73,6 +75,12 @@ def _run_async(coro):
 
 def _pdf_worker_mp_target(html_path: str, pdf_path: str, base_dir: str, pdf_scale: float | None) -> None:
     """Target function for multiprocessing.Process — runs _convert in a fresh process."""
+    # Packaged Windows app: the child process has no stdout/stderr; printing would
+    # raise "'NoneType' object has no attribute 'write'" and hide the real error.
+    if _sys.stdout is None:
+        _sys.stdout = open(os.devnull, "w")
+    if _sys.stderr is None:
+        _sys.stderr = open(os.devnull, "w")
     from backend.app.services.reports._pdf_worker import _convert
     asyncio.run(_convert(
         html_path=html_path,
@@ -671,7 +679,14 @@ def fill_and_print(
             try:
                 context = await browser.new_context(base_url=base_url)
                 page = await context.new_page()
-                await page.set_content(html_source, wait_until="networkidle")
+                # Load from a file, not set_content: the browser pipe refuses pages over 100 MB
+                from backend.app.services.reports._pdf_worker import _load_html
+                _page_tmp = tempfile.mkdtemp(prefix="neura_pdf_page_")
+                try:
+                    await _load_html(page, html_source, base_url, _page_tmp, "page.html")
+                    await page.wait_for_load_state("networkidle")
+                finally:
+                    shutil.rmtree(_page_tmp, ignore_errors=True)
                 await page.emulate_media(media="print")
                 scale_value = pdf_scale or 1.0
                 if not isinstance(scale_value, (int, float)):

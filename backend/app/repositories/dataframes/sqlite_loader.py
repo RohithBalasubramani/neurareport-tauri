@@ -110,6 +110,25 @@ class SQLiteDataFrameLoader:
                 df.insert(0, "rowid", rowid_series)
         return df
 
+    def _date_separator(self, quoted_table: str, quoted_col: str) -> str:
+        """Return " " or "T": the date/time separator the column's values use.
+
+        Looks at one stored value; defaults to "T" when the column is empty,
+        not text, or cannot be read.
+        """
+        try:
+            with sqlite3.connect(str(self.db_path), timeout=300) as con:
+                row = con.execute(
+                    f'SELECT "{quoted_col}" FROM "{quoted_table}" '
+                    f'WHERE "{quoted_col}" IS NOT NULL LIMIT 1'
+                ).fetchone()
+        except Exception:
+            return "T"
+        value = row[0] if row else None
+        if isinstance(value, str) and len(value) > 10 and value[10] == " ":
+            return " "
+        return "T"
+
     def frame_date_filtered(
         self,
         table_name: str,
@@ -126,28 +145,34 @@ class SQLiteDataFrameLoader:
         quoted_table = clean.replace('"', '""')
         quoted_col = date_column.replace('"', '""')
 
+        # The comparison is on text, so the bounds must use the same
+        # date/time separator as the stored values: "2025-10-07T19:38:18+05:30"
+        # (logger tables) or "2026-11-25 06:10:00" (e.g. Coastal recipes).
+        # A "T" bound against space-separated values drops every row of the
+        # start day, because " " sorts before "T".
+        sep = self._date_separator(quoted_table, quoted_col)
+
+        def _with_sep(value: str) -> str:
+            text = str(value).strip()
+            if len(text) > 10 and text[10] in (" ", "T"):
+                text = text[:10] + sep + text[11:]
+            return text
+
         conditions = []
         params: list[str] = []
         if start_date:
             conditions.append(f'"{quoted_col}" >= ?')
-            sd = str(start_date).strip()
-            # Normalise to T separator so string comparison works
-            # correctly against DB values like 2025-10-07T19:38:18+05:30
-            if " " in sd and "T" not in sd:
-                sd = sd.replace(" ", "T", 1)
-            params.append(sd)
+            params.append(_with_sep(start_date))
         if end_date:
             conditions.append(f'"{quoted_col}" <= ?')
-            ed = str(end_date).strip()
-            if " " in ed and "T" not in ed:
-                ed = ed.replace(" ", "T", 1)
+            ed = _with_sep(end_date)
             # Snap to end of the specified precision so the boundary
             # is inclusive (e.g. 18:00 includes 18:00:30+05:30).
             if len(ed) == 10:       # YYYY-MM-DD
-                ed = ed + "T23:59:59.999999"
-            elif len(ed) == 16:     # YYYY-MM-DDTHH:MM
+                ed = ed + sep + "23:59:59.999999"
+            elif len(ed) == 16:     # YYYY-MM-DD HH:MM
                 ed = ed + ":59.999999"
-            elif len(ed) == 19:     # YYYY-MM-DDTHH:MM:SS
+            elif len(ed) == 19:     # YYYY-MM-DD HH:MM:SS
                 ed = ed + ".999999"
             params.append(ed)
 

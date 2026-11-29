@@ -334,15 +334,29 @@ class TemplateService:
         zip_filename = f"{safe_name}-{template_id[:8]}.zip"
         tmp_zip_path = _create_temp_path(suffix=".zip")
 
+        skipped_files: list[str] = []
         try:
-            with zipfile.ZipFile(tmp_zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+            # strict_timestamps=False: files dated before 1980 are stored with
+            # the 1980 date instead of failing the whole export.
+            with zipfile.ZipFile(tmp_zip_path, "w", zipfile.ZIP_DEFLATED, strict_timestamps=False) as zf:
                 for file_path in template_dir.rglob("*"):
                     if file_path.is_file():
-                        # Skip lock files and temp files
-                        if file_path.name.startswith(".") or file_path.suffix == ".lock":
+                        # Skip lock files and temp files (e.g. a filled_*.tmp a
+                        # running report is still writing)
+                        if file_path.name.startswith(".") or file_path.suffix in (".lock", ".tmp"):
                             continue
                         arcname = file_path.relative_to(template_dir)
-                        zf.write(file_path, arcname)
+                        try:
+                            zf.write(file_path, arcname)
+                        except OSError as file_exc:
+                            # A file held open by another program (Windows) or
+                            # removed mid-export must not fail the whole export.
+                            skipped_files.append(f"{arcname}: {file_exc}")
+            if skipped_files:
+                self.logger.warning(
+                    "template_export_zip_skipped_files",
+                    extra={"event": "template_export_zip_skipped_files", "template_id": template_id, "skipped": skipped_files[:50]},
+                )
         except Exception as exc:
             with contextlib.suppress(Exception):
                 tmp_zip_path.unlink(missing_ok=True)

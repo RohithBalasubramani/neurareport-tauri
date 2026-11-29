@@ -5,6 +5,8 @@ import json
 import logging
 import os
 import re
+import shutil
+import tempfile
 import subprocess
 import sys as _sys
 from backend.app.repositories.dataframes import SQLiteDataFrameLoader
@@ -66,6 +68,13 @@ _PDF_WORKER_SCRIPT = str(Path(__file__).with_name("_pdf_worker.py"))
 
 def _pdf_worker_mp_target(html_path: str, pdf_path: str, base_dir: str, pdf_scale: float | None) -> None:
     """Target function for multiprocessing.Process — runs _convert in a fresh process."""
+    # In the packaged Windows app (no console) the child process has no
+    # stdout/stderr; printing a progress line or an error then raises
+    # "'NoneType' object has no attribute 'write'" and hides the real error.
+    if _sys.stdout is None:
+        _sys.stdout = open(os.devnull, "w")
+    if _sys.stderr is None:
+        _sys.stderr = open(os.devnull, "w")
     from backend.app.services.reports._pdf_worker import _convert
     asyncio.run(_convert(
         html_path=html_path,
@@ -572,7 +581,13 @@ def fill_and_print(
                 page = await context.new_page()
                 _pdf_timeout_ms = int(os.environ.get("NEURA_PDF_RENDER_TIMEOUT_MS", "600000"))
                 page.set_default_timeout(_pdf_timeout_ms)
-                await page.set_content(html_source, wait_until="load", timeout=_pdf_timeout_ms)
+                # Load from a file, not set_content: the browser pipe refuses pages over 100 MB
+                from backend.app.services.reports._pdf_worker import _load_html
+                _page_tmp = tempfile.mkdtemp(prefix="neura_pdf_page_")
+                try:
+                    await _load_html(page, html_source, base_url, _page_tmp, "page.html")
+                finally:
+                    shutil.rmtree(_page_tmp, ignore_errors=True)
                 await page.emulate_media(media="print")
                 scale_value = pdf_scale or 1.0
                 if not isinstance(scale_value, (int, float)):

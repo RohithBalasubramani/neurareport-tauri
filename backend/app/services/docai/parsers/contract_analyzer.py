@@ -85,7 +85,18 @@ class ContractAnalyzer:
 
     def __init__(self) -> None:
         """Initialize the contract analyzer."""
-        self._nlp_available = self._check_nlp()
+        # Checked on first use, not at app start (importing spaCy is slow).
+        self._nlp_checked = None
+
+    @property
+    def _nlp_available(self) -> bool:
+        if self._nlp_checked is None:
+            self._nlp_checked = self._check_nlp()
+        return self._nlp_checked
+
+    @_nlp_available.setter
+    def _nlp_available(self, value: bool) -> None:
+        self._nlp_checked = value
 
     def _check_nlp(self) -> bool:
         """Check if NLP libraries are available."""

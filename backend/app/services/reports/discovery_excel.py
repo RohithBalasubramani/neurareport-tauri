@@ -200,7 +200,9 @@ def _apply_value_filters(df: pd.DataFrame, filters: list[tuple[str, list[str]]])
                 cmp = pd.to_numeric(series, errors="coerce").isin(numeric_values)
                 mask &= cmp.fillna(False)
                 continue
-        cmp = series.astype(str).str.strip().isin(normalized)
+        # Ignore letter case so "fluto_28p" also matches "FLUTO_28P".
+        wanted = {val.casefold() for val in normalized}
+        cmp = series.astype(str).str.strip().str.casefold().isin(wanted)
         mask &= cmp.fillna(False)
     return df.loc[mask]
 

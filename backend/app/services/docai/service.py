@@ -58,9 +58,32 @@ class DocAIService:
 
     def __init__(self) -> None:
         """Initialize the DocAI service."""
-        self._nlp_available = self._check_nlp()
-        self._embeddings_available = self._check_embeddings()
+        # Checked on first use, not here: the checks import spaCy (and load its
+        # language model) and sentence-transformers/PyTorch, which made every
+        # app start wait for libraries that reports never use.
+        self._nlp_checked: Optional[bool] = None
+        self._embeddings_checked: Optional[bool] = None
         self._llm_client = None
+
+    @property
+    def _nlp_available(self) -> bool:
+        if self._nlp_checked is None:
+            self._nlp_checked = self._check_nlp()
+        return self._nlp_checked
+
+    @_nlp_available.setter
+    def _nlp_available(self, value: bool) -> None:
+        self._nlp_checked = value
+
+    @property
+    def _embeddings_available(self) -> bool:
+        if self._embeddings_checked is None:
+            self._embeddings_checked = self._check_embeddings()
+        return self._embeddings_checked
+
+    @_embeddings_available.setter
+    def _embeddings_available(self, value: bool) -> None:
+        self._embeddings_checked = value
 
     # ---- LLM integration (mirrors SpreadsheetAIService pattern) ----
 

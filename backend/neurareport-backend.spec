@@ -285,7 +285,7 @@ exe = EXE(
     exclude_binaries=True,
     name='neurareport-backend',
     strip=False,
-    upx=True,
+    upx=False,  # UPX-packed DLLs decompress on every launch and slow startup
     console=False,  # No visible CMD window; Tauri captures stdout/stderr via Stdio::piped()
 )
 

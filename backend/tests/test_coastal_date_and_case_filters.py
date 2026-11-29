@@ -327,3 +327,27 @@ def test_value_labels_replace_sensor_fault_readings(tmp_path):
     out = ContractAdapter(contract).resolve_row_data(SQLiteDataFrameLoader(db), {}, start_date="2026-11-28 06:00:00",
                                                      end_date="2026-11-28 07:00:00")
     assert [str(v) for v in out["row_a"]] == ["45.2", "Sensor fault"]
+
+
+def test_batch_running_when_the_report_starts_is_not_a_new_batch(tmp_path):
+    # Batch 1 finished at 23:47 (counter -> 1); a report from 00:00 must not show
+    # it again as a batch finishing at 00:00 - only batch 2 (00:10) is in it.
+    db = tmp_path / "recipe_log.sqlite3"
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE neuract__SCALE_2_3 (timestamp_utc TEXT, BATCH_COUNT REAL, WATER_PV REAL)")
+    con.executemany("INSERT INTO neuract__SCALE_2_3 VALUES (?, ?, ?)", [
+        ("2026-11-28T23:47:39+05:30", 1, 60), ("2026-11-28T23:59:55+05:30", 1, 60),
+        ("2026-11-29T00:00:05+05:30", 1, 60), ("2026-11-29T00:10:19+05:30", 2, 61), ("2026-11-29T00:15:00+05:30", 2, 61)])
+    con.commit(); con.close()
+    contract = {
+        "mapping": {"row_water": "neuract__SCALE_2_3.WATER_PV"},
+        "date_columns": {"neuract__SCALE_2_3": "timestamp_utc"},
+        "pre_aggregate": {"batch_column": "BATCH_COUNT", "timestamp_column": "timestamp_utc",
+                          "strategy": "first_per_run", "skip_value": 0},
+        "row_tokens": ["row_water"], "tokens": {"row_tokens": ["row_water"]},
+    }
+    loader = SQLiteDataFrameLoader(db)
+    night = ContractAdapter(contract).resolve_row_data(loader, {}, start_date="2026-11-29 00:00:00", end_date="2026-11-29 06:00:00")
+    assert [float(v) for v in night["row_water"]] == [61.0]
+    both = ContractAdapter(contract).resolve_row_data(loader, {}, start_date="2026-11-28 06:00:00", end_date="2026-11-29 06:00:00")
+    assert [float(v) for v in both["row_water"]] == [60.0, 61.0]

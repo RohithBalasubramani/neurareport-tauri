@@ -129,6 +129,32 @@ class SQLiteDataFrameLoader:
             return " "
         return "T"
 
+    def row_before(self, table_name: str, date_column: str, start_date: str) -> pd.DataFrame:
+        """Return the last row logged before ``start_date`` (empty if none).
+
+        Counter-based batches need it: without the reading just before the
+        window, a batch already running at the start looks like a new one.
+        """
+        clean = self._assert_table(table_name)
+        quoted_table = clean.replace('"', '""')
+        quoted_col = date_column.replace('"', '""')
+        sep = self._date_separator(quoted_table, quoted_col)
+        text = str(start_date).strip()
+        if len(text) > 10 and text[10] in (" ", "T"):
+            text = text[:10] + sep + text[11:]
+        try:
+            with sqlite3.connect(str(self.db_path), timeout=300) as con:
+                df = pd.read_sql_query(
+                    f'SELECT rowid AS "__rowid__", * FROM "{quoted_table}" '
+                    f'WHERE "{quoted_col}" < ? ORDER BY "{quoted_col}" DESC LIMIT 1',
+                    con, params=[text],
+                )
+        except Exception:
+            return pd.DataFrame()
+        if "__rowid__" in df.columns and "rowid" not in df.columns:
+            df.insert(0, "rowid", df["__rowid__"].copy())
+        return df
+
     def frame_date_filtered(
         self,
         table_name: str,

@@ -532,11 +532,21 @@ class ContractAdapter:
                 # a real step: previous value one less and itself a batch (not the
                 # reset value 0, whose first row is the reset, not a batch finish)
                 stepped = ((num - num.shift()) == 1) & (num.shift() >= 1)
+                if "__lookback__" in df.columns:
+                    # the run holding the reading from before the window did not
+                    # finish in it, so its first row is not a finish time
+                    lb = df.groupby("__run__", sort=True)["__lookback__"].any()
+                    stepped = stepped & ~lb.shift(fill_value=False)
                 runs["__prev__"] = runs["__first__"].shift().where(stepped)
                 # "" (not NaN) when unknown, so the batch header keeps the field
                 # and shows an empty start instead of falling back to old rules
                 df["prev_timestamp_utc"] = df["__run__"].map(runs["__prev__"]).astype(object).where(
                     lambda s: s.notna(), "")
+            if "__lookback__" in df.columns:
+                # drop the batch that was already running when the window began
+                early = df.loc[df["__lookback__"].astype(bool), "__run__"].unique()
+                keep = ~df["__run__"].isin(early)
+                df, key = df.loc[keep], key.loc[keep]
             if skip_value is not None:
                 df = df.loc[key != self._normalize_numeric_str(str(skip_value).strip())]
                 if df.empty:
@@ -1065,9 +1075,25 @@ class ContractAdapter:
                 df, {k: v for k, v in value_filters.items() if k not in batch_value_filters}
             )
 
+        # Counter batches: add the reading just before the window, so a batch
+        # that was already running at the start (e.g. finished 23:47, report
+        # from 00:00) is not taken for a new one. It is dropped again below.
+        if (self._pre_aggregate or {}).get("strategy") == "first_per_run" and start_date and date_col \
+                and hasattr(loader, "row_before") and not df.empty:
+            try:
+                before = loader.row_before(source_table, date_col, start_date)
+            except Exception:
+                before = None
+            if before is not None and not before.empty:
+                before = before.reindex(columns=df.columns)
+                before["__lookback__"] = True
+                df = pd.concat([before, df.assign(__lookback__=False)], ignore_index=True)
+
         # Apply pre_aggregate (collapse time-series into one row per batch)
         if self._pre_aggregate:
             df = self._apply_pre_aggregate_df(df)
+        if "__lookback__" in df.columns:
+            df = df.drop(columns="__lookback__")
         if batch_value_filters:
             df = self._apply_value_filters_df(df, batch_value_filters)
 

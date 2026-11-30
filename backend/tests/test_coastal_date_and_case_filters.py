@@ -451,3 +451,42 @@ def test_shift_stock_hand_additions_and_scale_batches(tmp_path):
     assert set(rows) == {"MIXER-1 SALT", "SOYA OIL"}          # empty slot 2 hidden, name from the PLC
     assert rows["MIXER-1 SALT"]["a_set"] == 20 and rows["MIXER-1 SALT"]["a_act"] == 20
     assert rows["SOYA OIL"]["a_act"] == 17 and rows["SOYA OIL"]["b_act"] == 7   # batches 1+2 in A, 3 in B
+
+
+def _seq_db(tmp_path):
+    db = tmp_path / "recipe_log.sqlite3"
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE neuract__SCALE_2_3 (timestamp_utc TEXT, BATCH_COUNT REAL, WATER_PV REAL)")
+    counts = [0, 1, 2, 0, 1, 2, 3]   # finishes: 1 @14:01, 2 @14:02, 1 @14:04, 2 @14:05, 3 @14:06
+    con.executemany("INSERT INTO neuract__SCALE_2_3 VALUES (?, ?, ?)",
+                    [(f"2026-11-28T14:{m:02d}:00+05:30", c, 40 + m) for m, c in enumerate(counts)])
+    con.commit(); con.close()
+    contract = {
+        "mapping": {"row_plc": "neuract__SCALE_2_3.BATCH_COUNT", "row_seq": "neuract__SCALE_2_3.batch_seq"},
+        "date_columns": {"neuract__SCALE_2_3": "timestamp_utc"},
+        "filters": {"optional": {"batch_number": "neuract__SCALE_2_3.BATCH_COUNT"}},
+        "pre_aggregate": {"batch_column": "BATCH_COUNT", "timestamp_column": "timestamp_utc",
+                          "strategy": "first_per_run", "skip_value": 0, "filter_by": "sequence"},
+        "row_tokens": ["row_plc", "row_seq"], "tokens": {"row_tokens": ["row_plc", "row_seq"]},
+    }
+    return db, contract
+
+
+def test_batch_filter_by_running_number_picks_that_one_batch(tmp_path):
+    db, contract = _seq_db(tmp_path)
+    window = dict(start_date="2026-11-28 06:00:00", end_date="2026-11-29 06:00:00")
+    picked = ContractAdapter(contract).resolve_row_data(
+        SQLiteDataFrameLoader(db), {}, value_filters={"batch_number": ["4"]}, **window)
+    assert [int(v) for v in picked["row_seq"]] == [4] and [int(float(v)) for v in picked["row_plc"]] == [2]
+
+
+def test_batch_list_numbers_every_batch_with_its_finish_time(tmp_path):
+    from backend.legacy.services.mapping.key_options import _batch_number_options
+
+    db, contract = _seq_db(tmp_path)
+    batches = ContractAdapter(contract).counter_batch_list(
+        SQLiteDataFrameLoader(db), "2026-11-28 06:00:00", "2026-11-29 06:00:00")
+    assert [n for n, _ in batches] == [1, 2, 3, 4, 5]
+    values, labels = _batch_number_options(contract, db, "neuract__SCALE_2_3", "BATCH_COUNT", "timestamp_utc",
+                                           "2026-11-28 06:00:00", "2026-11-29 06:00:00")
+    assert values == ["1", "2", "3", "4", "5"] and labels["4"] == "4 - 28/11 14:05"

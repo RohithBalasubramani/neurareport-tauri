@@ -464,8 +464,8 @@ class ContractAdapter:
         except (ValueError, TypeError):
             return s
 
-    def _apply_value_filters_df(self, df, value_filters: Dict[str, list]):
-        """Apply equality filters from contract optional_filters."""
+    def _apply_value_filters_df(self, df, value_filters: Dict[str, list], column: str | None = None):
+        """Apply equality filters from contract optional_filters (or on ``column`` when given)."""
         import pandas as pd
 
         if not value_filters:
@@ -474,7 +474,7 @@ class ContractAdapter:
         for filter_key, filter_values in value_filters.items():
             col_expr = self._optional_filters.get(filter_key, "")
             m = _DIRECT_COLUMN_RE.match(col_expr)
-            col_name = m.group("column") if m else filter_key
+            col_name = column or (m.group("column") if m else filter_key)
             if col_name not in df.columns:
                 continue
             normalized = [str(v).strip() for v in filter_values if str(v or "").strip()]
@@ -970,6 +970,102 @@ class ContractAdapter:
 
         return result
 
+    def _row_source_table(self, row_tokens=None):
+        """Table the row tokens read from: the first row token's mapping, else parent_table.
+        Row tokens often live in the child (detail) table, not the parent (header) table."""
+        row_tokens = row_tokens or _ensure_sequence(self._raw.get("row_tokens")) or self._row_tokens
+        for tok in row_tokens or []:
+            ref = self._resolve_mapping_column(tok)
+            if ref:
+                return ref[0]
+        return self._parent_table
+
+    def _load_source_frame(self, loader, source_table, start_date, end_date):
+        """Rows of ``source_table`` in the window, date-filtered and without repeated
+        records. Returns (df, date_col); df is None when the table cannot be read."""
+        import pandas as pd
+
+        # Pre-filter at SQL level when date column is known to avoid loading
+        # millions of rows into memory (e.g. 2.7M temperature rows).
+        date_col = self._date_columns.get(source_table.lower()) or self._date_columns.get(source_table)
+        try:
+            if date_col and (start_date or end_date) and hasattr(loader, 'frame_date_filtered'):
+                df = loader.frame_date_filtered(source_table, date_col, start_date, end_date).copy()
+                logger.info("resolve_row_data: loaded %d rows from %s (SQL date-filtered)", len(df), source_table)
+            else:
+                df = loader.frame(source_table).copy()
+                logger.info("resolve_row_data: loaded %d rows from %s (full)", len(df), source_table)
+        except Exception:
+            logger.exception("resolve_row_data: failed to load table %r", source_table)
+            return None, date_col
+
+        # Apply DataFrame-level date filter as safety net (handles timezone stripping, snap, etc.)
+        df = self._apply_date_filter_df(df, source_table, start_date, end_date)
+        logger.info("resolve_row_data: %d rows after date filter (start=%s end=%s)", len(df), start_date, end_date)
+
+        # Time-stamped records that repeat in every column except the row id are
+        # the same record logged twice (Coastal's recipe log saved some batches
+        # twice under a new id); keep one so batches and weights are not doubled.
+        if date_col and date_col in df.columns and not df.empty:
+            _same = [c for c in df.columns if str(c).lower() not in ("__rowid__", "rowid", "id")]
+            _before = len(df)
+            df = df.drop_duplicates(subset=_same, keep="first")
+            if len(df) != _before:
+                logger.info("resolve_row_data: dropped %d repeated records from %s", _before - len(df), source_table)
+        return df, date_col
+
+    def _collapse_counter_batches(self, loader, df, source_table, date_col, start_date):
+        """One row per batch (pre_aggregate), with the batch already running at the
+        window start left out."""
+        import pandas as pd
+
+        # Counter batches: add the reading just before the window, so a batch
+        # that was already running at the start (e.g. finished 23:47, report
+        # from 00:00) is not taken for a new one. It is dropped again below.
+        if (self._pre_aggregate or {}).get("strategy") == "first_per_run" and start_date and date_col \
+                and hasattr(loader, "row_before") and not df.empty:
+            try:
+                before = loader.row_before(source_table, date_col, start_date)
+            except Exception:
+                before = None
+            if before is not None and not before.empty:
+                before = before.reindex(columns=df.columns)
+                before["__lookback__"] = True
+                df = pd.concat([before, df.assign(__lookback__=False)], ignore_index=True)
+
+        # Apply pre_aggregate (collapse time-series into one row per batch)
+        if self._pre_aggregate:
+            df = self._apply_pre_aggregate_df(df)
+        if "__lookback__" in df.columns:
+            df = df.drop(columns="__lookback__")
+        return df
+
+    def _batch_filter_column(self):
+        """Column a batch-number filter matches: the running number 1, 2 ... over the
+        chosen dates when pre_aggregate.filter_by is "sequence", else the PLC's own number."""
+        if str((self._pre_aggregate or {}).get("filter_by") or "").lower() == "sequence":
+            return "batch_seq"
+        return None
+
+    def counter_batch_list(self, loader, start_date=None, end_date=None):
+        """Every counter batch a report over these dates shows, in order, as
+        [(running number, finish time)]; None when the contract has no counter batches."""
+        pa = self._pre_aggregate or {}
+        if pa.get("strategy") != "first_per_run":
+            return None
+        source_table = self._row_source_table()
+        if not source_table:
+            return []
+        df, date_col = self._load_source_frame(loader, source_table, start_date, end_date)
+        if df is None or df.empty:
+            return []
+        df = self._collapse_counter_batches(loader, df, source_table, date_col, start_date)
+        if df.empty or "batch_seq" not in df.columns:
+            return []
+        ts = pa.get("timestamp_column") or date_col
+        finished = df[ts].astype(str).tolist() if ts in df.columns else [""] * len(df)
+        return [(int(n), f) for n, f in zip(df["batch_seq"], finished)]
+
     def resolve_row_data(
         self,
         loader,
@@ -1016,48 +1112,12 @@ class ContractAdapter:
         if not row_tokens:
             return pd.DataFrame()
 
-        # Determine source table from first row token mapping reference,
-        # falling back to parent_table.  Row tokens often live in the child
-        # (detail) table, not the parent (header) table.
-        source_table = None
-        for tok in row_tokens:
-            ref = self._resolve_mapping_column(tok)
-            if ref:
-                source_table = ref[0]
-                break
-        if not source_table:
-            source_table = self._parent_table
-
+        source_table = self._row_source_table(row_tokens)
         if not source_table:
             return pd.DataFrame()
-
-        # Pre-filter at SQL level when date column is known to avoid loading
-        # millions of rows into memory (e.g. 2.7M temperature rows).
-        date_col = self._date_columns.get(source_table.lower()) or self._date_columns.get(source_table)
-        try:
-            if date_col and (start_date or end_date) and hasattr(loader, 'frame_date_filtered'):
-                df = loader.frame_date_filtered(source_table, date_col, start_date, end_date).copy()
-                logger.info("resolve_row_data: loaded %d rows from %s (SQL date-filtered)", len(df), source_table)
-            else:
-                df = loader.frame(source_table).copy()
-                logger.info("resolve_row_data: loaded %d rows from %s (full)", len(df), source_table)
-        except Exception:
-            logger.exception("resolve_row_data: failed to load table %r", source_table)
+        df, date_col = self._load_source_frame(loader, source_table, start_date, end_date)
+        if df is None:
             return pd.DataFrame()
-
-        # Apply DataFrame-level date filter as safety net (handles timezone stripping, snap, etc.)
-        df = self._apply_date_filter_df(df, source_table, start_date, end_date)
-        logger.info("resolve_row_data: %d rows after date filter (start=%s end=%s)", len(df), start_date, end_date)
-
-        # Time-stamped records that repeat in every column except the row id are
-        # the same record logged twice (Coastal's recipe log saved some batches
-        # twice under a new id); keep one so batches and weights are not doubled.
-        if date_col and date_col in df.columns and not df.empty:
-            _same = [c for c in df.columns if str(c).lower() not in ("__rowid__", "rowid", "id")]
-            _before = len(df)
-            df = df.drop_duplicates(subset=_same, keep="first")
-            if len(df) != _before:
-                logger.info("resolve_row_data: dropped %d repeated records from %s", _before - len(df), source_table)
 
         # Apply value filters. A filter whose column does not exist yet (e.g.
         # machine_name, which WINDOW_DIFF creates from RUNHOURS columns) is kept
@@ -1080,27 +1140,9 @@ class ContractAdapter:
                 df, {k: v for k, v in value_filters.items() if k not in batch_value_filters}
             )
 
-        # Counter batches: add the reading just before the window, so a batch
-        # that was already running at the start (e.g. finished 23:47, report
-        # from 00:00) is not taken for a new one. It is dropped again below.
-        if (self._pre_aggregate or {}).get("strategy") == "first_per_run" and start_date and date_col \
-                and hasattr(loader, "row_before") and not df.empty:
-            try:
-                before = loader.row_before(source_table, date_col, start_date)
-            except Exception:
-                before = None
-            if before is not None and not before.empty:
-                before = before.reindex(columns=df.columns)
-                before["__lookback__"] = True
-                df = pd.concat([before, df.assign(__lookback__=False)], ignore_index=True)
-
-        # Apply pre_aggregate (collapse time-series into one row per batch)
-        if self._pre_aggregate:
-            df = self._apply_pre_aggregate_df(df)
-        if "__lookback__" in df.columns:
-            df = df.drop(columns="__lookback__")
+        df = self._collapse_counter_batches(loader, df, source_table, date_col, start_date)
         if batch_value_filters:
-            df = self._apply_value_filters_df(df, batch_value_filters)
+            df = self._apply_value_filters_df(df, batch_value_filters, column=self._batch_filter_column())
 
         # Apply group_aggregate (sum across batches → single row)
         if self._group_aggregate:

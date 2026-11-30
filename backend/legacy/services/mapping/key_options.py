@@ -27,6 +27,34 @@ from backend.legacy.services.mapping.helpers import (
 logger = logging.getLogger(__name__)
 
 
+def _batch_finish_label(value):
+    """'2026-11-28T08:19:02+05:30' -> '28/11 08:19' (the text as it is when not a date)."""
+    from datetime import datetime
+    try:
+        return datetime.fromisoformat(str(value).strip().replace(" ", "T", 1)).strftime("%d/%m %H:%M")
+    except ValueError:
+        return str(value)
+
+
+def _batch_sequence_options(contract, db_path, start_date, end_date):
+    """Options for a batch filter by running number: every batch in the chosen dates
+    numbered 1, 2 ... in time order, labelled with its finish time ("5 - 28/11 08:19").
+    The same batches and numbers the report shows (ContractAdapter.counter_batch_list)."""
+    try:
+        from backend.app.services.reports.contract_adapter import ContractAdapter
+        from backend.legacy.utils.connection_utils import get_loader_for_ref
+
+        batches = ContractAdapter(contract).counter_batch_list(get_loader_for_ref(db_path), start_date, end_date)
+    except Exception:
+        logger.exception("batch_sequence_options_failed")
+        return None
+    if batches is None:
+        return None
+    values = [str(n) for n, _ in batches]
+    labels = {str(n): f"{n} - {_batch_finish_label(f)}" for n, f in batches}
+    return values, labels
+
+
 def _batch_number_options(contract, db_path, table, column, date_column, start_date, end_date):
     """Options for a batch-counter filter (contract pre_aggregate first_per_run).
 
@@ -37,6 +65,8 @@ def _batch_number_options(contract, db_path, table, column, date_column, start_d
     pre = (contract or {}).get("pre_aggregate") or {}
     if str(pre.get("strategy") or "") != "first_per_run" or pre.get("batch_column") != column:
         return None
+    if str(pre.get("filter_by") or "").lower() == "sequence":
+        return _batch_sequence_options(contract, db_path, start_date, end_date)
     try:
         import pandas as pd
         from backend.legacy.utils.connection_utils import get_loader_for_ref

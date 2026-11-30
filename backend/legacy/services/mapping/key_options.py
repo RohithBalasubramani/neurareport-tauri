@@ -27,6 +27,48 @@ from backend.legacy.services.mapping.helpers import (
 logger = logging.getLogger(__name__)
 
 
+def _batch_number_options(contract, db_path, table, column, date_column, start_date, end_date):
+    """Options for a batch-counter filter (contract pre_aggregate first_per_run).
+
+    The PLC's batch number restarts at every reset, so one number can mean
+    several batches. Returns (["1", "2", ...], {"5": "5 (3 batches)", ...})
+    without the reset value, or None when the column is not a batch counter.
+    """
+    pre = (contract or {}).get("pre_aggregate") or {}
+    if str(pre.get("strategy") or "") != "first_per_run" or pre.get("batch_column") != column:
+        return None
+    try:
+        import pandas as pd
+        from backend.legacy.utils.connection_utils import get_loader_for_ref
+
+        loader = get_loader_for_ref(db_path)
+        if date_column and (start_date or end_date) and hasattr(loader, "frame_date_filtered"):
+            df = loader.frame_date_filtered(table, date_column, start_date, end_date)
+        else:
+            df = loader.frame(table)
+        if df is None or df.empty or column not in df.columns:
+            return [], {}
+        ts = pre.get("timestamp_column")
+        if ts and ts in df.columns:
+            df = df.sort_values(ts, kind="stable")
+        nums = pd.to_numeric(df[column], errors="coerce").ffill()
+        firsts = nums[nums != nums.shift()].dropna()
+        skip = pd.to_numeric(pd.Series([pre.get("skip_value")]), errors="coerce").iloc[0]
+        if skip == skip:   # not NaN
+            firsts = firsts[firsts != skip]
+        counts = firsts.value_counts().sort_index()
+    except Exception:
+        logger.exception("batch_number_options_failed")
+        return None
+
+    def _text(v):
+        return str(int(v)) if float(v).is_integer() else str(v)
+
+    values = [_text(v) for v in counts.index]
+    labels = {_text(v): f"{_text(v)} ({n} batch{'es' if n != 1 else ''})" for v, n in counts.items()}
+    return values, labels
+
+
 def mapping_key_options(
     template_id: str,
     request: Request,
@@ -147,6 +189,7 @@ def mapping_key_options(
         return {"keys": {}}
 
     options: dict[str, list[str]] = {}
+    option_labels: dict[str, dict[str, str]] = {}
     debug_payload: dict[str, Any] = {
         "template_id": template_id,
         "connection_id": effective_connection_id,
@@ -276,6 +319,12 @@ def mapping_key_options(
 
             if binding_source:
                 token_debug["binding_source"] = binding_source
+            batch_options = _batch_number_options(
+                contract_data if contract_path.exists() else {},
+                db_path, table_clean, column_clean, date_column_name, start_date, end_date,
+            )
+            if batch_options is not None:
+                rows, option_labels[token] = batch_options
             options[token] = rows
             if token_debug.get("error"):
                 logger.warning(
@@ -304,6 +353,9 @@ def mapping_key_options(
         },
     )
     response: dict[str, Any] = {"keys": options}
+    if option_labels:
+        # shown in the drop-down instead of the bare value (the value is still sent)
+        response["labels"] = option_labels
     write_debug_log(template_id, kind=kind, event="mapping_key_options", payload=debug_payload)
     if debug:
         response["debug"] = debug_payload

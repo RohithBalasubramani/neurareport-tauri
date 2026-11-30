@@ -555,6 +555,11 @@ class ContractAdapter:
                 # Last timestamp of each run = batch end time
                 df["end_timestamp_utc"] = df.groupby("__run__", sort=False)[ts_col].transform("last")
             df = df.drop_duplicates(subset=["__run__"], keep="first").drop(columns="__run__")
+            # Running number over every batch in the chosen dates (the PLC's own
+            # number restarts at each reset). Set before any batch-number filter,
+            # so a filtered report still shows each batch's place in the day.
+            df["batch_seq"] = range(1, len(df) + 1)
+            df["batch_total"] = len(df)
         elif skip_value is not None:
             # Filter out rows matching skip_value
             mask = df[batch_col].astype(str).str.strip() != str(skip_value).strip()
@@ -1107,6 +1112,7 @@ class ContractAdapter:
 
         melt_alias_set: set[str] = set()
         if self._reshape_rules:
+            self._report_window = (start_date, end_date)
             df = self._apply_reshape_df(df, loader, source_table, scheduled=scheduled)
             logger.info("resolve_row_data: %d rows after reshape", len(df))
             # Build set of reshape alias column names for fallback resolution
@@ -1598,6 +1604,11 @@ class ContractAdapter:
                         except Exception:
                             logger.exception("resolve_row_data: open-period drop check failed (non-fatal)")
 
+            elif strategy == "SHIFT_STOCK":
+                # One row per item (bin / oil); per shift: opening, consumption,
+                # closing - each read from any table at the shift's times.
+                df = self._apply_shift_stock(rule, loader)
+
             elif strategy == "WINDOW_DIFF":
                 # Detect run intervals from cumulative counter changes.
                 # column_groups: [{machine_name, columns: [HRS, MIN, SEC]}]
@@ -1973,6 +1984,109 @@ class ContractAdapter:
         result = pd.DataFrame(out_rows)
         logger.info("hourly_pivot: %d sensors → %d rows × %d cols (days=%d)", len(sensors), len(result), len(result.columns), num_days)
         return result
+
+    def _apply_shift_stock(self, rule: dict, loader) -> "pd.DataFrame":
+        """Stock per shift for one report day (Coastal bin / oil stock reports).
+
+        rule = {
+          "strategy": "SHIFT_STOCK",
+          "shifts": [{"name": "a", "start": "06:00", "end": "14:00"}, ...],
+          "items": [{"name": "BIN-1",
+                     "opening":     {"kind": "reading", "table": T, "column": C, "at": "start"},
+                     "consumption": {"kind": "sum", "table": "recipes", "column": "bin1_act",
+                                     "time_column": "start_time"},
+                     "closing":     {"kind": "reading", "table": T, "column": C, "at": "end"}}],
+        }
+        kinds: "reading"  - first logged value at/after the time (within 10 min);
+               "sum"      - total of a column for rows inside the shift;
+               "snapshot" - the value a PLC writes for a few seconds at the time
+                            (first non-zero value in the minute; 0 if only zeros,
+                            empty if nothing was logged). "signed16": true reads
+                            65428 as -108 (16-bit PLC integer).
+        The day is the date of the report's start; a shift ending earlier than it
+        starts (22:00-06:00) ends the next day. Output columns: item, then
+        <shift>_open, <shift>_cons, <shift>_close for each shift.
+        """
+        import pandas as pd
+        from datetime import datetime, timedelta
+
+        start = str((getattr(self, "_report_window", None) or (None, None))[0] or "").strip()
+        try:
+            day = datetime.strptime(start[:10], "%Y-%m-%d")
+        except ValueError:
+            return pd.DataFrame()
+        tables = getattr(loader, "frame_date_filtered", None)
+        if tables is None:
+            return pd.DataFrame()
+        fmt = "%Y-%m-%d %H:%M:%S"
+        cache: dict = {}
+
+        def _frame(table, time_col, a, b):
+            key = (table, time_col, a, b)
+            if key not in cache:
+                try:
+                    frame = loader.frame_date_filtered(table, time_col, a.strftime(fmt), b.strftime(fmt))
+                    cache[key] = frame.sort_values(time_col, kind="stable") if time_col in frame.columns else frame
+                except Exception:
+                    logger.exception("SHIFT_STOCK: cannot read %s", table)
+                    cache[key] = pd.DataFrame()
+            return cache[key]
+
+        def _num(v):
+            try:
+                f = float(v)
+            except (TypeError, ValueError):
+                return None
+            return None if f != f else f
+
+        def _value(spec, s_from, s_to):
+            if not isinstance(spec, Mapping):
+                return None
+            kind = str(spec.get("kind") or "reading").lower()
+            table, col = spec.get("table"), spec.get("column")
+            time_col = spec.get("time_column") or "timestamp_utc"
+            if not table or not col:
+                return None
+            when = s_from if str(spec.get("at") or "start") == "start" else s_to
+            if kind == "sum":
+                frame = _frame(table, time_col, s_from, s_to)
+                if frame.empty or col not in frame.columns:
+                    return 0.0
+                return float(pd.to_numeric(frame[col], errors="coerce").fillna(0).sum())
+            if kind == "snapshot":
+                frame = _frame(table, time_col, when, when + timedelta(seconds=int(spec.get("window_sec") or 60)))
+                if frame.empty or col not in frame.columns:
+                    return None
+                vals = [x for x in (_num(v) for v in frame[col]) if x is not None]
+                found = next((x for x in vals if x != 0), 0.0 if vals else None)
+                if found is not None and spec.get("signed16") and found > 32767:
+                    found -= 65536
+                return found
+            frame = _frame(table, time_col, when, when + timedelta(minutes=int(spec.get("window_min") or 10)))
+            if frame.empty or col not in frame.columns:
+                return None
+            vals = [x for x in (_num(v) for v in frame[col]) if x is not None]
+            return vals[0] if vals else None
+
+        shifts = []
+        for sh in rule.get("shifts") or []:
+            h1, m1 = (int(x) for x in str(sh.get("start", "06:00")).split(":")[:2])
+            h2, m2 = (int(x) for x in str(sh.get("end", "14:00")).split(":")[:2])
+            s_from = day.replace(hour=h1, minute=m1)
+            s_to = day.replace(hour=h2, minute=m2)
+            if s_to <= s_from:
+                s_to += timedelta(days=1)
+            shifts.append((str(sh.get("name") or len(shifts) + 1).lower(), s_from, s_to))
+
+        rows = []
+        for item in rule.get("items") or []:
+            row = {"item": item.get("name", "")}
+            for name, s_from, s_to in shifts:
+                for part, key in (("opening", "open"), ("consumption", "cons"), ("closing", "close")):
+                    row[f"{name}_{key}"] = _value(item.get(part), s_from, s_to)
+            rows.append(row)
+        logger.info("SHIFT_STOCK applied: %d items x %d shifts for %s", len(rows), len(shifts), day.date())
+        return pd.DataFrame(rows)
 
     def _apply_window_diff(self, df, rule: dict, loader) -> "pd.DataFrame":
         """Detect machine run intervals from RUNHOURS cumulative counters."""

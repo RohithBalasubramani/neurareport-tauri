@@ -39,6 +39,7 @@ export default function TimePeriodCard({
   keyFields,
   keyValues,
   keyOptions,
+  keyOptionLabels = {},
   onKeyValueChange,
 }) {
   const theme = useTheme()
@@ -164,7 +165,7 @@ export default function TimePeriodCard({
                       : (
                         <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 0.5 }}>
                           {clean.map((v) => (
-                            <Chip key={v} label={v} size="small" />
+                            <Chip key={v} label={(keyOptionLabels[key] || {})[v] || v} size="small" />
                           ))}
                         </Box>
                       )
@@ -182,7 +183,7 @@ export default function TimePeriodCard({
                   {(keyOptions[key] || []).map((option) => (
                     <MenuItem key={option} value={option}>
                       <Checkbox checked={(keyValues[key] || []).includes(option)} size="small" />
-                      {option}
+                      {(keyOptionLabels[key] || {})[option] || option}
                     </MenuItem>
                   ))}
                 </Select>

@@ -133,6 +133,7 @@ export default function ReportsPage() {
             keyFields={config.keyFields}
             keyValues={config.keyValues}
             keyOptions={config.keyOptions}
+            keyOptionLabels={config.keyOptionLabels}
             onKeyValueChange={config.handleKeyValueChange}
           />
 

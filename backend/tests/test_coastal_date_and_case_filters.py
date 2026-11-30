@@ -351,3 +351,64 @@ def test_batch_running_when_the_report_starts_is_not_a_new_batch(tmp_path):
     assert [float(v) for v in night["row_water"]] == [61.0]
     both = ContractAdapter(contract).resolve_row_data(loader, {}, start_date="2026-11-28 06:00:00", end_date="2026-11-29 06:00:00")
     assert [float(v) for v in both["row_water"]] == [60.0, 61.0]
+
+
+def test_shift_stock_reads_bin_weights_and_recipe_use_per_shift(tmp_path):
+    db = tmp_path / "recipe_log.sqlite3"
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE neuract__BIN_REMANING_WEIGHTS (timestamp_utc TEXT, BIN1 REAL)")
+    con.executemany("INSERT INTO neuract__BIN_REMANING_WEIGHTS VALUES (?, ?)", [
+        ("2026-11-28T05:59:58+05:30", 5), ("2026-11-28T06:00:00+05:30", 0), ("2026-11-28T14:00:01+05:30", 2364),
+        ("2026-11-28T22:00:03+05:30", 2093), ("2026-11-29T06:00:03+05:30", 129)])
+    con.execute("CREATE TABLE recipes (id INTEGER PRIMARY KEY, start_time TEXT, bin1_act REAL)")
+    con.executemany("INSERT INTO recipes (start_time, bin1_act) VALUES (?, ?)", [
+        ("2026-11-28 07:00:00", 983), ("2026-11-28 15:00:00", 4142), ("2026-11-29 01:00:00", 1964), ("2026-11-29 06:00:00", 50)])
+    con.execute("CREATE TABLE neuract__OIL_STOCK (timestamp_utc TEXT, FISH_REM REAL)")
+    con.executemany("INSERT INTO neuract__OIL_STOCK VALUES (?, ?)", [
+        ("2026-11-28T06:00:16+05:30", 0), ("2026-11-28T06:00:17+05:30", 65428), ("2026-11-28T06:05:00+05:30", 0)])
+    con.commit(); con.close()
+    w = {"table": "neuract__BIN_REMANING_WEIGHTS", "column": "BIN1"}
+    toks = ["item"] + [f"{s}_{k}" for s in "abc" for k in ("open", "cons", "close")]
+    contract = {
+        "mapping": {t: "COMPUTED" for t in toks},
+        "join": {"parent_table": "neuract__BIN_REMANING_WEIGHTS", "parent_key": "rowid",
+                 "child_table": "neuract__BIN_REMANING_WEIGHTS", "child_key": "rowid"},
+        "date_columns": {"neuract__BIN_REMANING_WEIGHTS": "timestamp_utc"},
+        "reshape_rules": [{"strategy": "SHIFT_STOCK", "output_columns": toks,
+                           "shifts": [{"name": "a", "start": "06:00", "end": "14:00"}, {"name": "b", "start": "14:00", "end": "22:00"},
+                                      {"name": "c", "start": "22:00", "end": "06:00"}],
+                           "items": [{"name": "BIN-1", "opening": {"kind": "reading", "at": "start", **w},
+                                      "consumption": {"kind": "sum", "table": "recipes", "column": "bin1_act", "time_column": "start_time"},
+                                      "closing": {"kind": "reading", "at": "end", **w}},
+                                     {"name": "FISH OIL", "closing": {"kind": "snapshot", "at": "start", "table": "neuract__OIL_STOCK",
+                                                                      "column": "FISH_REM", "signed16": True}}]}],
+        "row_tokens": toks, "tokens": {"row_tokens": toks},
+    }
+    out = ContractAdapter(contract).resolve_row_data(SQLiteDataFrameLoader(db), {}, start_date="2026-11-28 06:00:00",
+                                                     end_date="2026-11-29 06:00:00")
+    bin1 = out.iloc[0]
+    assert [bin1[c] for c in toks[1:]] == [0, 983, 2364, 2364, 4142, 2093, 2093, 1964, 129]
+    fish = out.iloc[1]
+    assert fish["a_close"] == -108 and pd.isna(fish["b_close"])   # 65428 = -108; nothing logged at 14:00
+
+
+def test_counter_batches_get_a_running_number_that_survives_the_batch_filter(tmp_path):
+    db = tmp_path / "recipe_log.sqlite3"
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE neuract__SCALE_2_3 (timestamp_utc TEXT, BATCH_COUNT REAL, WATER_PV REAL)")
+    counts = [0, 1, 2, 0, 1, 2, 3]
+    con.executemany("INSERT INTO neuract__SCALE_2_3 VALUES (?, ?, ?)",
+                    [(f"2026-11-28T14:{m:02d}:00+05:30", c, 40 + m) for m, c in enumerate(counts)])
+    con.commit(); con.close()
+    contract = {
+        "mapping": {"row_seq": "neuract__SCALE_2_3.batch_seq", "row_total": "neuract__SCALE_2_3.batch_total"},
+        "date_columns": {"neuract__SCALE_2_3": "timestamp_utc"},
+        "filters": {"optional": {"batch_number": "neuract__SCALE_2_3.BATCH_COUNT"}},
+        "pre_aggregate": {"batch_column": "BATCH_COUNT", "timestamp_column": "timestamp_utc",
+                          "strategy": "first_per_run", "skip_value": 0},
+        "row_tokens": ["row_seq", "row_total"], "tokens": {"row_tokens": ["row_seq", "row_total"]},
+    }
+    loader = SQLiteDataFrameLoader(db)
+    window = dict(start_date="2026-11-28 06:00:00", end_date="2026-11-29 06:00:00")
+    picked = ContractAdapter(contract).resolve_row_data(loader, {}, value_filters={"batch_number": ["2"]}, **window)
+    assert [int(v) for v in picked["row_seq"]] == [2, 4] and {int(v) for v in picked["row_total"]} == {5}

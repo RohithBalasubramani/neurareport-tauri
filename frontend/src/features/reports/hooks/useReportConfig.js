@@ -16,6 +16,7 @@ export default function useReportConfig({ startDate, endDate } = {}) {
   const [selectedTemplate, setSelectedTemplate] = useState(searchParams.get('template') || '')
   const [keyValues, setKeyValues] = useState({})
   const [keyOptions, setKeyOptions] = useState({})
+  const [keyOptionLabels, setKeyOptionLabels] = useState({})
   const [loading, setLoading] = useState(false)
 
   const keyOptionsRequestIdRef = useRef(0)
@@ -65,6 +66,7 @@ export default function useReportConfig({ startDate, endDate } = {}) {
 
         if (requestId === keyOptionsRequestIdRef.current) {
           setKeyOptions(result.keys || {})
+          setKeyOptionLabels(result.labels || {})
           // Clear any key selections that are no longer valid for this date range
           setKeyValues((prev) => {
             const validKeys = result.keys || {}
@@ -126,6 +128,7 @@ export default function useReportConfig({ startDate, endDate } = {}) {
     outputLabel,
     keyValues,
     keyOptions,
+    keyOptionLabels,
     keyFields,
     loading,
     handleTemplateChange,

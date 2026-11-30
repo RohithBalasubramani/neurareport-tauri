@@ -1495,6 +1495,8 @@ export async function fetchTemplateKeyOptions(
           : [],
       ]),
     ),
+    // optional display text per value, e.g. {"5": "5 (3 batches)"}; the value is what gets sent
+    labels: data?.labels && typeof data.labels === 'object' ? data.labels : {},
   }
 }
 

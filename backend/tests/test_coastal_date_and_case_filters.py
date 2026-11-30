@@ -368,7 +368,7 @@ def test_shift_stock_reads_bin_weights_and_recipe_use_per_shift(tmp_path):
         ("2026-11-28T06:00:16+05:30", 0), ("2026-11-28T06:00:17+05:30", 65428), ("2026-11-28T06:05:00+05:30", 0)])
     con.commit(); con.close()
     w = {"table": "neuract__BIN_REMANING_WEIGHTS", "column": "BIN1"}
-    toks = ["item"] + [f"{s}_{k}" for s in "abc" for k in ("open", "cons", "close")]
+    toks = ["item"] + [f"{s}_{k}" for s in "abc" for k in ("open", "cons", "close")] + ["a_add", "b_add", "c_add"]
     contract = {
         "mapping": {t: "COMPUTED" for t in toks},
         "join": {"parent_table": "neuract__BIN_REMANING_WEIGHTS", "parent_key": "rowid",
@@ -377,7 +377,7 @@ def test_shift_stock_reads_bin_weights_and_recipe_use_per_shift(tmp_path):
         "reshape_rules": [{"strategy": "SHIFT_STOCK", "output_columns": toks,
                            "shifts": [{"name": "a", "start": "06:00", "end": "14:00"}, {"name": "b", "start": "14:00", "end": "22:00"},
                                       {"name": "c", "start": "22:00", "end": "06:00"}],
-                           "items": [{"name": "BIN-1", "opening": {"kind": "reading", "at": "start", **w},
+                           "items": [{"name": "BIN-1", "opening": {"kind": "reading", "at": "start", **w}, "added": {"kind": "balance"},
                                       "consumption": {"kind": "sum", "table": "recipes", "column": "bin1_act", "time_column": "start_time"},
                                       "closing": {"kind": "reading", "at": "end", **w}},
                                      {"name": "FISH OIL", "closing": {"kind": "snapshot", "at": "start", "table": "neuract__OIL_STOCK",
@@ -387,7 +387,8 @@ def test_shift_stock_reads_bin_weights_and_recipe_use_per_shift(tmp_path):
     out = ContractAdapter(contract).resolve_row_data(SQLiteDataFrameLoader(db), {}, start_date="2026-11-28 06:00:00",
                                                      end_date="2026-11-29 06:00:00")
     bin1 = out.iloc[0]
-    assert [bin1[c] for c in toks[1:]] == [0, 983, 2364, 2364, 4142, 2093, 2093, 1964, 129]
+    assert [bin1[c] for c in toks[1:10]] == [0, 983, 2364, 2364, 4142, 2093, 2093, 1964, 129]
+    assert [bin1[f"{s}_add"] for s in "abc"] == [3347, 3871, 0]   # closing - opening + discharged
     fish = out.iloc[1]
     assert fish["a_close"] == -108 and pd.isna(fish["b_close"])   # 65428 = -108; nothing logged at 14:00
 
@@ -412,3 +413,41 @@ def test_counter_batches_get_a_running_number_that_survives_the_batch_filter(tmp
     window = dict(start_date="2026-11-28 06:00:00", end_date="2026-11-29 06:00:00")
     picked = ContractAdapter(contract).resolve_row_data(loader, {}, value_filters={"batch_number": ["2"]}, **window)
     assert [int(v) for v in picked["row_seq"]] == [2, 4] and {int(v) for v in picked["row_total"]} == {5}
+
+
+def test_shift_stock_hand_additions_and_scale_batches(tmp_path):
+    db = tmp_path / "recipe_log.sqlite3"
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE neuract__HAND2 (timestamp_utc TEXT, H2_M1_NAME TEXT, H2_M1_SP REAL, H2_M1_PV REAL, H2_M2_NAME TEXT, H2_M2_SP REAL, H2_M2_PV REAL)")
+    # two batches of salt 10/10 (screen fills, then clears), one with a glitch reading in between
+    con.executemany("INSERT INTO neuract__HAND2 VALUES (?, ?, ?, ?, ?, ?, ?)", [
+        ("2026-10-23T09:00:00+05:30", "", 0, 0, "", 0, 0), ("2026-10-23T09:26:00+05:30", "salt", 10, 9, "", 0, 0),
+        ("2026-10-23T09:27:00+05:30", "salt", 10, 10, "", 0, 0), ("2026-10-23T09:29:00+05:30", "", 0, 0, "", 0, 0),
+        ("2026-10-23T09:35:00+05:30", None, 10, 10, "", 0, 0), ("2026-10-23T10:24:00+05:30", "", 0, 0, "", 0, 0)])
+    con.execute("CREATE TABLE neuract__SCALE_2_3 (timestamp_utc TEXT, BATCH_COUNT REAL, SOYA_OIL_PV REAL)")
+    con.executemany("INSERT INTO neuract__SCALE_2_3 VALUES (?, ?, ?)", [
+        ("2026-10-23T09:00:00+05:30", 0, 5), ("2026-10-23T09:10:00+05:30", 1, 9), ("2026-10-23T09:11:00+05:30", 1, 9),
+        ("2026-10-23T09:30:00+05:30", 2, 8), ("2026-10-23T15:00:00+05:30", 3, 7)])
+    con.commit(); con.close()
+    watch = ["H2_M1_SP", "H2_M1_PV", "H2_M2_SP", "H2_M2_PV"]
+    hand = {"kind": "hand_add", "table": "neuract__HAND2", "watch": watch}
+    items = [{"name": f"MIXER-1 MATERIAL {i}", "name_from": {"table": "neuract__HAND2", "column": f"H2_M{i}_NAME"},
+              "name_format": "MIXER-1 {name}", "hide_empty": True,
+              "parts": {"set": {**hand, "column": f"H2_M{i}_SP"}, "act": {**hand, "column": f"H2_M{i}_PV"}}} for i in (1, 2)]
+    items.append({"name": "SOYA OIL", "parts": {"act": {"kind": "batch_sum", "table": "neuract__SCALE_2_3",
+                                                        "column": "SOYA_OIL_PV", "counter": "BATCH_COUNT"}}})
+    toks = ["item", "a_set", "a_act", "b_act"]
+    contract = {
+        "mapping": {t: "COMPUTED" for t in toks},
+        "join": {"parent_table": "neuract__HAND2", "parent_key": "rowid", "child_table": "neuract__HAND2", "child_key": "rowid"},
+        "date_columns": {"neuract__HAND2": "timestamp_utc"},
+        "reshape_rules": [{"strategy": "SHIFT_STOCK", "output_columns": toks, "items": items,
+                           "shifts": [{"name": "a", "start": "06:00", "end": "14:00"}, {"name": "b", "start": "14:00", "end": "22:00"}]}],
+        "row_tokens": toks, "tokens": {"row_tokens": toks},
+    }
+    out = ContractAdapter(contract).resolve_row_data(SQLiteDataFrameLoader(db), {}, start_date="2026-10-23 06:00:00",
+                                                     end_date="2026-10-24 06:00:00")
+    rows = {r["item"]: r for r in out.to_dict("records")}
+    assert set(rows) == {"MIXER-1 SALT", "SOYA OIL"}          # empty slot 2 hidden, name from the PLC
+    assert rows["MIXER-1 SALT"]["a_set"] == 20 and rows["MIXER-1 SALT"]["a_act"] == 20
+    assert rows["SOYA OIL"]["a_act"] == 17 and rows["SOYA OIL"]["b_act"] == 7   # batches 1+2 in A, 3 in B

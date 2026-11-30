@@ -2005,7 +2005,8 @@ class ContractAdapter:
                             65428 as -108 (16-bit PLC integer).
         The day is the date of the report's start; a shift ending earlier than it
         starts (22:00-06:00) ends the next day. Output columns: item, then
-        <shift>_open, <shift>_cons, <shift>_close for each shift.
+        <shift>_open, <shift>_cons, <shift>_close for each shift, plus
+        <shift>_add when the item has "added": {"kind": "balance"}.
         """
         import pandas as pd
         from datetime import datetime, timedelta
@@ -2062,11 +2063,49 @@ class ContractAdapter:
                 if found is not None and spec.get("signed16") and found > 32767:
                     found -= 65536
                 return found
+            if kind == "batch_sum":
+                # sum `column` at the row where a batch counter steps up (one row
+                # per finished batch), e.g. oil weighed by the oil scale
+                frame = _frame(table, time_col, s_from, s_to)
+                counter = spec.get("counter")
+                if frame.empty or col not in frame.columns or counter not in frame.columns:
+                    return 0.0
+                cnt = pd.to_numeric(frame[counter], errors="coerce")
+                step = (cnt != cnt.shift()) & (cnt.fillna(0) != 0)
+                return float(pd.to_numeric(frame.loc[step, col], errors="coerce").fillna(0).sum())
+            if kind == "hand_add":
+                # hand additions at a mixer: the screen fills for a batch and is
+                # cleared (all zero) when the next batch starts. One fill = one
+                # batch; take the highest value of `column` during the fill and
+                # count it in the shift where the fill ends.
+                frame = _frame(table, time_col, s_from, s_to)
+                watch = [c for c in (spec.get("watch") or []) if c in frame.columns]
+                if frame.empty or col not in frame.columns or not watch:
+                    return 0.0
+                busy = frame[watch].apply(pd.to_numeric, errors="coerce").fillna(0).ne(0).any(axis=1)
+                fill_id = (busy != busy.shift()).cumsum()
+                vals = pd.to_numeric(frame[col], errors="coerce").fillna(0)
+                return float(vals[busy].groupby(fill_id[busy]).max().sum())
             frame = _frame(table, time_col, when, when + timedelta(minutes=int(spec.get("window_min") or 10)))
             if frame.empty or col not in frame.columns:
                 return None
             vals = [x for x in (_num(v) for v in frame[col]) if x is not None]
             return vals[0] if vals else None
+
+        def _item_name(item):
+            # "name_from": {"table", "column"} = the most common non-empty text in
+            # that column over the report day (e.g. a mixer slot's material name)
+            spec = item.get("name_from")
+            label = item.get("name", "")
+            if isinstance(spec, Mapping) and spec.get("table") and spec.get("column"):
+                frame = _frame(spec["table"], spec.get("time_column") or "timestamp_utc", day_from, day_to)
+                if not frame.empty and spec["column"] in frame.columns:
+                    names = frame[spec["column"]].dropna().astype(str).str.strip()
+                    names = names[names != ""]
+                    if not names.empty:
+                        found = names.str.upper().value_counts().index[0]
+                        return str(item.get("name_format") or "{name}").format(name=found)
+            return label
 
         shifts = []
         for sh in rule.get("shifts") or []:
@@ -2078,12 +2117,25 @@ class ContractAdapter:
                 s_to += timedelta(days=1)
             shifts.append((str(sh.get("name") or len(shifts) + 1).lower(), s_from, s_to))
 
+        day_from = min((s[1] for s in shifts), default=day)
+        day_to = max((s[2] for s in shifts), default=day + timedelta(days=1))
         rows = []
         for item in rule.get("items") or []:
-            row = {"item": item.get("name", "")}
+            row = {"item": _item_name(item)}
+            # default parts: opening / consumption / closing; an item may list its
+            # own, e.g. "parts": {"set": spec, "act": spec} -> <shift>_set, <shift>_act
+            parts = item.get("parts") if isinstance(item.get("parts"), Mapping) else {
+                "open": item.get("opening"), "cons": item.get("consumption"), "close": item.get("closing")}
             for name, s_from, s_to in shifts:
-                for part, key in (("opening", "open"), ("consumption", "cons"), ("closing", "close")):
-                    row[f"{name}_{key}"] = _value(item.get(part), s_from, s_to)
+                for key, spec in parts.items():
+                    row[f"{name}_{key}"] = _value(spec, s_from, s_to)
+                # "added": {"kind": "balance"} = closing - opening + consumption,
+                # i.e. what was loaded during the shift (no PLC counter needed)
+                if isinstance(item.get("added"), Mapping):
+                    o, c, x = row.get(f"{name}_open"), row.get(f"{name}_cons"), row.get(f"{name}_close")
+                    row[f"{name}_add"] = (x - o + c) if None not in (o, c, x) else None
+            if item.get("hide_empty") and not any(v for k, v in row.items() if k != "item"):
+                continue   # e.g. a mixer slot nobody used that day
             rows.append(row)
         logger.info("SHIFT_STOCK applied: %d items x %d shifts for %s", len(rows), len(shifts), day.date())
         return pd.DataFrame(rows)
